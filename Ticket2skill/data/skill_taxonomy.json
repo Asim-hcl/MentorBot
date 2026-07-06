@@ -1,0 +1,30 @@
+{
+  "Programming": {
+    "python": {},
+    "javascript": {},
+    "java": {},
+    "sql": {}
+  },
+  "Infrastructure": {
+    "devops_cicd": {},
+    "docker_kubernetes": {},
+    "aws_cloud": {},
+    "linux_sysadmin": {},
+    "networking": {}
+  },
+  "Data": {
+    "machine_learning": {},
+    "data_engineering": {},
+    "database_admin": {}
+  },
+  "Web": {
+    "react_frontend": {},
+    "nodejs_backend": {},
+    "api_development": {},
+    "microservices": {}
+  },
+  "Operations": {
+    "security": {},
+    "qa_testing": {}
+  }
+}
