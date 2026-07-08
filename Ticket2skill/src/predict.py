@@ -133,18 +133,30 @@ def load_predictor(
     graph = SkillGraph(taxonomy_path)
     config.classifier.num_skills = graph.num_leaves
 
+    device = config.training.device if torch.cuda.is_available() else "cpu"
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+    # Override encoder model_name from the checkpoint if available so the right
+    # architecture is built regardless of what Config defaults to.
+    ckpt_args = checkpoint.get("args", {})
+    if "model_name" in ckpt_args:
+        config.encoder.model_name = ckpt_args["model_name"]
+
     # Build model & load weights
     model = TicketSkillClassifier(config.encoder, config.classifier)
-    device = config.training.device if torch.cuda.is_available() else "cpu"
-    checkpoint = torch.load(checkpoint_path, map_location=device)
 
-    # Remap keys: run_training.py saves as TicketSkillModel (encoder.encoder.*)
-    # but TicketSkillClassifier expects (encoder.backbone.encoder.*)
+    # Remap keys: run_training.py saves as TicketSkillModel (encoder.embeddings.*, encoder.encoder.*)
+    # but TicketSkillClassifier expects (encoder.backbone.embeddings.*, encoder.backbone.encoder.*)
     state_dict = checkpoint["model_state_dict"]
     model_keys = set(model.state_dict().keys())
 
-    # Check if keys already match
-    if not model_keys.intersection(state_dict.keys()):
+    # Detect mismatch by checking encoder keys specifically — head keys overlap so
+    # checking any intersection is not reliable.
+    ckpt_encoder_keys = {k for k in state_dict if k.startswith("encoder.")}
+    model_encoder_keys = {k for k in model_keys if k.startswith("encoder.")}
+    needs_remap = bool(ckpt_encoder_keys) and not ckpt_encoder_keys.intersection(model_encoder_keys)
+
+    if needs_remap:
         remapped = {}
         for k, v in state_dict.items():
             if k.startswith("encoder."):
@@ -156,7 +168,10 @@ def load_predictor(
             remapped[new_key] = v
         state_dict = remapped
 
-    model.load_state_dict(state_dict, strict=False)
+    missing, unexpected = model.load_state_dict(state_dict, strict=False)
+    if missing:
+        import logging as _log
+        _log.getLogger(__name__).warning(f"Missing keys when loading checkpoint: {missing[:5]}")
 
     # Tokenizer
     tokenizer = AutoTokenizer.from_pretrained(config.encoder.model_name)

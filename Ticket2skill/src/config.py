@@ -18,7 +18,7 @@ class Paths:
         self.data_raw = self.root / "data" / "raw"
         self.data_processed = self.root / "data" / "processed"
         self.skill_taxonomy = self.root / "data" / "skill_taxonomy.json"
-        self.checkpoints = self.root / "outputs"
+        self.checkpoints = self.root / "checkpoints"
         # ensure dirs exist
         for d in [self.data_raw, self.data_processed, self.checkpoints]:
             d.mkdir(parents=True, exist_ok=True)
@@ -26,10 +26,10 @@ class Paths:
 
 @dataclass
 class EncoderConfig:
-    model_name: str = "roberta-base"
+    model_name: str = "sentence-transformers/all-mpnet-base-v2"
     max_seq_length: int = 256
-    embedding_dim: int = 768          # CLS token dim for roberta-base
-    freeze_layers: int = 8            # freeze first N transformer layers
+    embedding_dim: int = 768          # hidden dim for mpnet-base-v2
+    freeze_layers: int = 0            # fine-tune all layers
     dropout: float = 0.1
 
 

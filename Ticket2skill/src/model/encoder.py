@@ -41,11 +41,25 @@ class TicketEncoder(nn.Module):
             input_ids:      (batch, seq_len)
             attention_mask:  (batch, seq_len)
         Returns:
-            z: (batch, embedding_dim)  — the [CLS] embedding
+            z: (batch, embedding_dim)
+        Uses mean-pooling + L2 norm for sentence-transformer models,
+        CLS-token for everything else (e.g. roberta-base).
         """
         outputs = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
-        cls_embedding = outputs.last_hidden_state[:, 0, :]  # [CLS] token
-        z = self.dropout(cls_embedding)
+        model_type = self.backbone.config.model_type  # e.g. "mpnet", "roberta", "bert"
+
+        if model_type == "mpnet":
+            # Mean pooling over non-padding tokens (matches sentence-transformers)
+            mask = attention_mask.unsqueeze(-1).float()
+            summed = (outputs.last_hidden_state * mask).sum(dim=1)
+            counts = mask.sum(dim=1).clamp(min=1e-9)
+            pooled = summed / counts
+            pooled = torch.nn.functional.normalize(pooled, p=2, dim=1)
+        else:
+            # CLS token (roberta, bert, etc.)
+            pooled = outputs.last_hidden_state[:, 0, :]
+
+        z = self.dropout(pooled)
         return z
 
     @property

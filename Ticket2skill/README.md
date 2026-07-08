@@ -75,7 +75,7 @@ python main.py init
 Train the model on your seed labeled data:
 
 ```bash
-python main.py bootstrap
+python run_training.py --epochs 20 --lr 3e-5
 ```
 
 This will:

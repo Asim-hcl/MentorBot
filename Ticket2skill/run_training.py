@@ -61,12 +61,15 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--data", default=str(PROJECT_ROOT / "data" / "raw" / "ticket_skill_mapping_1100.xlsx"))
     p.add_argument("--output_dir", default=str(PROJECT_ROOT / "outputs"))
-    p.add_argument("--model_name", default="roberta-base")
+    p.add_argument("--checkpoint_dir", default=str(PROJECT_ROOT / "checkpoints"))
+    p.add_argument("--model_name", default="sentence-transformers/all-mpnet-base-v2",
+                   help="Sentence-Transformer model from HF (e.g. all-mpnet-base-v2, all-MiniLM-L6-v2).")
     p.add_argument("--max_len", type=int, default=256)
     p.add_argument("--epochs", type=int, default=10)
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--lr", type=float, default=2e-5)
-    p.add_argument("--freeze_layers", type=int, default=8)
+    p.add_argument("--freeze_layers", type=int, default=0,
+                   help="Number of early transformer layers to freeze (0 = fine-tune everything).")
     p.add_argument("--hidden_dim", type=int, default=256)
     p.add_argument("--dropout", type=float, default=0.3)
     p.add_argument("--seed", type=int, default=42)
@@ -166,21 +169,26 @@ class TicketDataset(Dataset):
 # ---------------------------------------------------------------------------
 
 class TicketSkillModel(nn.Module):
-    """Encoder (RoBERTa) + multi-label classifier head."""
+    """Sentence-Transformer encoder + multi-label classifier head.
 
-    def __init__(self, model_name, num_skills, hidden_dim=256, dropout=0.3, freeze_layers=8):
+    Uses mean pooling over token embeddings (masked by attention_mask), matching
+    how sentence-transformers builds sentence representations. Embedding is
+    L2-normalized before the classifier head.
+    """
+
+    def __init__(self, model_name, num_skills, hidden_dim=256, dropout=0.3, freeze_layers=0):
         super().__init__()
         from transformers import AutoModel
         self.encoder = AutoModel.from_pretrained(model_name)
 
-        # Freeze early layers
-        if freeze_layers > 0:
+        # Optionally freeze early layers of the transformer
+        if freeze_layers > 0 and hasattr(self.encoder, "encoder") and hasattr(self.encoder, "embeddings"):
             modules = [self.encoder.embeddings] + list(self.encoder.encoder.layer[:freeze_layers])
             for m in modules:
                 for p in m.parameters():
                     p.requires_grad = False
 
-        emb_dim = self.encoder.config.hidden_size  # 768 for base models
+        emb_dim = self.encoder.config.hidden_size  # 768 for mpnet-base, 384 for MiniLM-L6
         self.head = nn.Sequential(
             nn.Linear(emb_dim, hidden_dim),
             nn.ReLU(),
@@ -188,10 +196,18 @@ class TicketSkillModel(nn.Module):
             nn.Linear(hidden_dim, num_skills),
         )
 
+    @staticmethod
+    def mean_pool(last_hidden_state, attention_mask):
+        mask = attention_mask.unsqueeze(-1).float()
+        summed = (last_hidden_state * mask).sum(dim=1)
+        counts = mask.sum(dim=1).clamp(min=1e-9)
+        return summed / counts
+
     def forward(self, input_ids, attention_mask):
         out = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
-        cls = out.last_hidden_state[:, 0, :]  # [CLS] token
-        return self.head(cls)
+        pooled = self.mean_pool(out.last_hidden_state, attention_mask)
+        pooled = nn.functional.normalize(pooled, p=2, dim=1)
+        return self.head(pooled)
 
     def predict_proba(self, input_ids, attention_mask):
         return torch.sigmoid(self.forward(input_ids, attention_mask))
@@ -385,6 +401,7 @@ def main():
     args = parse_args()
     set_seed(args.seed)
     os.makedirs(args.output_dir, exist_ok=True)
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
 
     device = "cpu" if args.cpu else ("cuda" if torch.cuda.is_available() else "cpu")
     fp16 = device == "cuda"
@@ -442,6 +459,9 @@ def main():
     logger.info(f"Starting training: {args.epochs} epochs, batch_size={args.batch_size}")
     logger.info(f"{'='*60}")
 
+    best_ckpt_path = os.path.join(args.checkpoint_dir, "best_model.pt")
+    latest_ckpt_path = os.path.join(args.checkpoint_dir, "latest.pt")
+
     for epoch in range(1, args.epochs + 1):
         loss = train_one_epoch(model, train_loader, criterion, optimizer, scheduler, device, fp16)
         val_labels, val_probs = evaluate(model, val_loader, device)
@@ -452,11 +472,28 @@ def main():
         history["val_macro_f1"].append(metrics["macro_f1"])
         history["val_hamming"].append(metrics["hamming_loss"])
 
+        # Always save the latest checkpoint (for resume / inspection)
+        torch.save({
+            "epoch": epoch,
+            "model_state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+            "skill_names": SKILL_NAMES,
+            "args": vars(args),
+            "val_metrics": metrics,
+        }, latest_ckpt_path)
+
         marker = ""
         if metrics["macro_f1"] > best_f1:
             best_f1 = metrics["macro_f1"]
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
-            marker = " ★ best"
+            # Persist best model immediately so we don't lose it on crash
+            torch.save({
+                "epoch": epoch,
+                "model_state_dict": best_state,
+                "skill_names": SKILL_NAMES,
+                "args": vars(args),
+                "val_metrics": metrics,
+            }, best_ckpt_path)
+            marker = f" ★ best (saved to {best_ckpt_path})"
 
         logger.info(
             f"Epoch {epoch:2d}/{args.epochs} │ "
@@ -491,17 +528,17 @@ def main():
     save_per_skill_f1_chart(per_skill, args.output_dir)
     save_prediction_heatmap(test_labels, test_probs, args.output_dir)
 
-    # Checkpoint
-    ckpt_path = os.path.join(args.output_dir, "best_model.pt")
+    # Final best checkpoint (re-save with test metrics + history included)
+    ckpt_path = os.path.join(args.checkpoint_dir, "best_model.pt")
     torch.save({
-        "model_state_dict": best_state or model.state_dict(),
+        "model_state_dict": best_state or {k: v.cpu() for k, v in model.state_dict().items()},
         "skill_names": SKILL_NAMES,
         "args": vars(args),
         "test_metrics": test_metrics,
         "per_skill_f1": per_skill,
         "history": history,
     }, ckpt_path)
-    logger.info(f"Saved model: {ckpt_path}")
+    logger.info(f"Saved best model: {ckpt_path}")
 
     # Report JSON
     report = {

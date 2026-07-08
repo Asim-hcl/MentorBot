@@ -9,7 +9,8 @@ Usage:
     python main.py al_round
 
     # Predict on a single ticket
-    python main.py predict "My VPN keeps disconnecting when I try to access the internal wiki"
+    main.py predict "ticket query" --checkpoint outputs/best_model.pt
+
 """
 import argparse
 import json
@@ -146,12 +147,20 @@ def cmd_al_round(config: Config):
     al_loop.save_pools(config.paths.data_processed)
 
 
-def cmd_predict(config: Config, ticket_text: str):
+def cmd_predict(config: Config, ticket_text: str, checkpoint: str = None):
     """Predict skills for a single ticket."""
-    ckpt_path = config.paths.checkpoints / "latest.pt"
-    if not ckpt_path.exists():
-        ckpt_path = config.paths.checkpoints / "best_model.pt"
+    if checkpoint:
+        ckpt_path = Path(checkpoint)
+    else:
+        ckpt_path = config.paths.checkpoints / "latest.pt"
+        if not ckpt_path.exists():
+            ckpt_path = config.paths.checkpoints / "best_model.pt"
 
+    if not ckpt_path.exists():
+        logger.error(f"Checkpoint not found: {ckpt_path}")
+        sys.exit(1)
+
+    logger.info(f"Loading model from: {ckpt_path}")
     predictor = load_predictor(ckpt_path, config.paths.skill_taxonomy, config)
     result = predictor.predict(ticket_text)
 
@@ -172,6 +181,8 @@ def main():
     parser = argparse.ArgumentParser(description="Ticket-to-Skill Mapping System")
     parser.add_argument("command", choices=["init", "bootstrap", "al_round", "predict"])
     parser.add_argument("text", nargs="?", default="", help="Ticket text (for predict command)")
+    parser.add_argument("--checkpoint", default=None,
+                        help="Path to a specific model checkpoint .pt file (for predict command)")
     args = parser.parse_args()
 
     config = Config()
@@ -186,7 +197,7 @@ def main():
         if not args.text:
             logger.error("Provide ticket text for prediction.")
             sys.exit(1)
-        cmd_predict(config, args.text)
+        cmd_predict(config, args.text, checkpoint=args.checkpoint)
 
 
 if __name__ == "__main__":
